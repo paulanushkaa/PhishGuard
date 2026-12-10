@@ -24,16 +24,17 @@
       <div class="wn-url-value" id="wn-url">-</div>
     </div>
 
-    <div class="wn-webrisk-box" id="wn-webrisk-box" style="display:none">
-      <p class="wn-webrisk-text" id="wn-webrisk-text"></p>
-      <p class="wn-webrisk-attribution">
-        Advisory provided by Google &middot;
-        <a href="https://docs.cloud.google.com/web-risk/docs/advisory" target="_blank" rel="noopener">Web Risk Advisory</a>
-      </p>
+    <button id="wn-details-btn" class="wn-details-btn" type="button">In Details</button>
+
+    <div id="wn-details-panel" class="wn-details-panel" hidden>
+      <div class="wn-details-title">Why this URL was flagged as High Risk</div>
+      <div id="wn-details-reasons" class="wn-details-reasons"></div>
+      <div class="wn-details-note">These details explain the evidence already used by PhishGuard. Opening this section does not perform a new scan or change the risk score.</div>
     </div>
 
     <div class="wn-actions">
       <button id="wn-back-btn" class="wn-btn wn-btn-primary">Go back to safety</button>
+      <button id="wn-analysis-btn" class="wn-btn wn-btn-analysis" type="button">View Full Security Analysis</button>
       <button id="wn-proceed-btn" class="wn-btn wn-btn-danger">Proceed anyway (not recommended)</button>
     </div>
 

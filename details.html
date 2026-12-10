@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhishGuard - Detailed Security Analysis</title>
+  <link rel="icon" href="icons/icon48.png" />
+  <link rel="stylesheet" href="details.css" />
+</head>
+<body>
+  <header class="dt-header">
+    <div class="dt-header-inner">
+      <img src="icons/icon48.png" alt="" class="dt-logo" />
+      <div class="dt-header-title">
+        <div class="dt-brand">PhishGuard</div>
+        <div class="dt-subtitle">Detailed Security Analysis</div>
+      </div>
+      <div class="dt-header-meta" id="dt-header-meta"></div>
+    </div>
+    <nav class="dt-nav" id="dt-nav" aria-label="Sections"></nav>
+  </header>
+
+  <main class="dt-main">
+    <div id="dt-banner" class="dt-banner" hidden></div>
+    <div id="dt-status" class="dt-status">Loading analysis…</div>
+    <div id="dt-root"></div>
+    <p class="dt-footer">
+      This page only presents the analysis record already produced by the PhishGuard background service worker.
+      It does not run a new scan, recompute the risk score, or change any verdict. PhishGuard is a client-side tool
+      and can make mistakes in either direction.
+    </p>
+  </main>
+
+  <script src="details.js" type="module"></script>
+</body>
+</html>

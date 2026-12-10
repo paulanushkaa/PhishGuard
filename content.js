@@ -12,22 +12,22 @@
 // which js/riskEngine.js treats as UNKNOWN (contributes 0, never "safe",
 // never "malicious"), not as an implicit "nothing found."
 
-// NOTE ON MODULE LOADING:
-// Chrome does not support "type": "module" for manifest-declared
-// content_scripts (unlike the background service_worker, which does).
-// A top-level `import` statement here would throw "Cannot use import
-// statement outside a module" because Chrome always loads manifest
-// content scripts as classic (non-module) scripts. Dynamic import()
-// works from a classic script and always loads its target as a real ES
-// module regardless of how that target is declared, so we use it here
-// instead. The imported file (js/psl.js) is unchanged - same exports,
-// same logic - and must be listed in manifest.json's
-// web_accessible_resources so this page-context dynamic import (and
-// psl.js's own internal fetch of js/psl_data.json) is allowed to load it.
+// NOTE ON PSL ACCESS (v5.5.0 fix):
+// Chrome loads manifest content_scripts as classic scripts, so they cannot
+// `import` ES modules. An earlier build worked around that with a dynamic
+// import(chrome.runtime.getURL("js/psl.js")). That pattern is fragile: the
+// module request is made on behalf of the PAGE's frame, so it depends on
+// web_accessible_resources and on the host page's own policies, and on some
+// pages (e.g. https://www.youtube.com/) Chrome refuses it with "Unsafe
+// attempt to load URL chrome-extension://... from frame https://...".
 //
-// Everything below is wrapped in an async IIFE (rather than top-level
-// await) for the same reason: top-level await also requires module
-// context, which manifest content scripts don't get.
+// The content script now never loads extension code or data into the page
+// context. The Public Suffix List stays owned by the service worker
+// (background.js already imports js/psl.js as a module), and this script asks
+// it, over chrome.runtime messaging, for the registrable domains of the
+// hostnames it encounters. No web_accessible_resources are needed.
+//
+// The async IIFE below is kept because the script awaits those lookups.
 (async () => {
 
 const SUSPICIOUS_KEYWORDS_LOCAL = [
@@ -37,30 +37,56 @@ const SUSPICIOUS_KEYWORDS_LOCAL = [
   "bank", "banking", "invoice", "password",
 ];
 
-// Loaded once before any analysis runs. Using the REAL Public Suffix List
-// here (not a naive hostname.split(".").slice(-2) heuristic) matters: the
-// naive version would treat e.g. "shop.example.co.uk" and
-// "totally-different-company.co.uk" as the "same registrable domain"
-// (both reduce to "co.uk"), silently hiding a genuine cross-domain
+// Registrable-domain comparison uses the REAL Public Suffix List (resolved by
+// the service worker via js/psl.js), not a naive hostname.split(".").slice(-2)
+// heuristic: the naive version would treat e.g. "shop.example.co.uk" and
+// "totally-different-company.co.uk" as the "same registrable domain" (both
+// reduce to "co.uk"), silently hiding a genuine cross-domain
 // credential-submission red flag on any multi-part-TLD site.
-let ensurePslLoaded, registrableDomainSync;
-let _psl = null;
-try {
-  ({ ensurePslLoaded, registrableDomainSync } = await import(
-    chrome.runtime.getURL("js/psl.js")
-  ));
-  _psl = await ensurePslLoaded();
-} catch (e) {
-  _psl = null; // handled per-call below - falls back to exact hostname match only
-}
+//
+// sameRegistrableDomain() must stay synchronous (it is called from many DOM
+// loops), so lookups are two-pass: a hostname not yet in the cache is queued
+// and treated conservatively (not same-domain) for that pass; resolveRegistrable
+// Domains() then fetches all queued hostnames in ONE message and the analysis
+// is re-run once with the cache populated (see runAnalysisResolved()).
+const _regDomainCache = new Map(); // hostname -> registrable domain, or null if lookup failed
+const _pendingHostnames = new Set();
+const MAX_HOSTNAMES_PER_REQUEST = 500;
 
 function sameRegistrableDomain(hostA, hostB) {
   if (!hostA || !hostB) return false;
   const a = hostA.toLowerCase();
   const b = hostB.toLowerCase();
   if (a === b) return true;
-  if (!_psl) return false; // PSL failed to load - be conservative, don't claim same-origin
-  return registrableDomainSync(a, _psl) === registrableDomainSync(b, _psl);
+  const ra = _regDomainCache.get(a);
+  const rb = _regDomainCache.get(b);
+  if (ra === undefined || rb === undefined) {
+    if (ra === undefined) _pendingHostnames.add(a);
+    if (rb === undefined) _pendingHostnames.add(b);
+    return false; // not resolved yet - the caller re-runs after resolution
+  }
+  if (ra === null || rb === null) return false; // PSL lookup failed - be conservative, don't claim same-origin
+  return ra === rb;
+}
+
+async function resolveRegistrableDomains() {
+  const hostnames = Array.from(_pendingHostnames).slice(0, MAX_HOSTNAMES_PER_REQUEST);
+  _pendingHostnames.clear();
+  if (hostnames.length === 0) return;
+  let domains = null;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "PHISHGUARD_RESOLVE_REGISTRABLE_DOMAINS",
+      hostnames,
+    });
+    if (response && response.ok && response.domains) domains = response.domains;
+  } catch (e) {
+    // Extension context invalidated or service worker unreachable: handled below.
+  }
+  for (const h of hostnames) {
+    const d = domains && typeof domains[h] === "string" ? domains[h] : null;
+    _regDomainCache.set(h, d); // null = failed; conservative per-call fallback, never retried in a loop
+  }
 }
 
 function analyzeForms() {
@@ -456,8 +482,20 @@ function analyzeForms() {
     }
   }
 
-  function sendAnalysis() {
-    const result = runAnalysis();
+  // Pass 1 collects any hostnames not yet resolved; if there are any, they are
+  // resolved in a single batch and the (pure, read-only) analysis runs again.
+  async function runAnalysisResolved() {
+    let result = runAnalysis();
+    if (_pendingHostnames.size > 0) {
+      await resolveRegistrableDomains();
+      result = runAnalysis();
+      _pendingHostnames.clear(); // anything still queued (over the batch cap) is handled on the next scan
+    }
+    return result;
+  }
+
+  async function sendAnalysis() {
+    const result = await runAnalysisResolved();
     try {
       chrome.runtime.sendMessage({ type: "PHISHGUARD_DOM_ANALYSIS", payload: result });
     } catch (e) {

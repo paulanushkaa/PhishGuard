@@ -405,3 +405,7 @@ phishguard/
 ├── icons/
 └── README.md (this file)
 ```
+
+## v5.5.0 fix: PSL access from the content script
+
+`content.js` no longer dynamic-imports `js/psl.js` through `chrome.runtime.getURL(...)`. That request was made on behalf of the host page's frame and Chrome rejected it on https://www.youtube.com/ ("Unsafe attempt to load URL chrome-extension://... Domains, protocols and ports must match"). The service worker (`background.js`), which already owns the PSL, now answers a `PHISHGUARD_RESOLVE_REGISTRABLE_DOMAINS` message with registrable domains computed by the unchanged `js/psl.js`. `web_accessible_resources` was removed from `manifest.json`, so no extension files are exposed to websites.

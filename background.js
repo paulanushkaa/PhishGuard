@@ -27,16 +27,10 @@
 
 import { predictUrl } from "./js/mlModel.js";
 import { urlFacts, extractFeatures } from "./js/featureExtractor.js";
-import { ensurePslLoaded } from "./js/psl.js";
+import { ensurePslLoaded, registrableDomainSync } from "./js/psl.js";
 import { computeRisk } from "./js/riskEngine.js";
 import { getDomainIntelligence, getDnsRecords } from "./js/domainService.js";
 import { resetChain, recordRedirect, recordCommitted, clearChain, summarizeChain } from "./js/redirectTracker.js";
-// EXTERNAL THREAT-INTELLIGENCE VALIDATION LAYER (not one of Ranks 1-7 - see
-// js/webRiskClient.js's own header comment). js/riskEngine.js above is
-// completely untouched by this integration; checkWebRisk()/fuseWebRiskIntoRisk()
-// are the only two functions this file calls to add Google Web Risk as an
-// independent validation source on top of riskEngine.js's existing verdict.
-import { checkWebRisk, fuseWebRiskIntoRisk } from "./js/webRiskClient.js";
 
 // Warm the PSL cache at service-worker startup so the very first navigation
 // doesn't pay the fetch cost inline.
@@ -47,6 +41,87 @@ ensurePslLoaded().catch(() => {
 const tabAnalysis = new Map(); // tabId -> analysis record
 const tabGeneration = new Map(); // tabId -> current generation number
 const allowedOnce = new Set(); // "tabId|url" pairs the user chose to proceed past
+
+// ---------------------------------------------------------------------------
+// BLOCKED-PAGE ANALYSIS SNAPSHOTS (for the "View Full Security Analysis"
+// button on warning.html). When a HIGH_RISK page is replaced by warning.html,
+// the tab's live analysis record is cleared (the warning page is not an
+// analyzable URL). Just BEFORE that redirect, maybeRedirectToWarning() saves a
+// minimal, tab-specific copy of the record here so details.html can still
+// explain the block without the user visiting the dangerous site.
+//
+// Two layers, because MV3 service workers can be suspended:
+//  - blockedSnapshots (Map): fast, in-memory, authoritative while the worker lives.
+//  - chrome.storage.session: survives worker suspension; memory-only (never
+//    written to disk), cleared when the browser closes, and by default only
+//    readable from trusted extension contexts - not from content scripts or
+//    web pages.
+// A snapshot is served ONLY while that exact tab is still showing
+// warning.html for that exact blocked URL (see getValidBlockedSnapshot()).
+const blockedSnapshots = new Map(); // tabId -> { url, savedAt, record }
+const WARNING_PAGE_BASE = chrome.runtime.getURL("warning.html");
+const snapshotKey = (tabId) => `pgBlocked:${tabId}`;
+const sessionStore = () => (chrome.storage && chrome.storage.session ? chrome.storage.session : null);
+
+// Only what details.html reads - no internal caches, nothing the page does not display.
+function buildSnapshotRecord(record) {
+  return JSON.parse(JSON.stringify({
+    url: record.url,
+    generation: record.generation,
+    ml: record.ml,
+    domSignals: record.domSignals,
+    domain: record.domain,
+    dns: record.dns,
+    redirect: record.redirect,
+    risk: record.risk,
+    urlFacts: record.urlFacts,
+    updatedAt: record.updatedAt,
+  }));
+}
+
+function saveBlockedSnapshot(tabId, record) {
+  try {
+    const snap = { url: record.url, savedAt: Date.now(), record: buildSnapshotRecord(record) };
+    blockedSnapshots.set(tabId, snap); // synchronous: available immediately
+    const store = sessionStore();
+    if (store) store.set({ [snapshotKey(tabId)]: snap }).catch(() => { /* in-memory copy still serves */ });
+  } catch (e) {
+    /* never let snapshotting interfere with blocking */
+  }
+}
+
+function clearBlockedSnapshot(tabId) {
+  blockedSnapshots.delete(tabId);
+  try {
+    const store = sessionStore();
+    if (store) store.remove(snapshotKey(tabId)).catch(() => {});
+  } catch (e) { /* ignore */ }
+}
+
+async function getValidBlockedSnapshot(tabId) {
+  let snap = blockedSnapshots.get(tabId) || null;
+  if (!snap) {
+    try {
+      const store = sessionStore();
+      if (store) {
+        const got = await store.get(snapshotKey(tabId));
+        snap = got && got[snapshotKey(tabId)] ? got[snapshotKey(tabId)] : null;
+        if (snap) blockedSnapshots.set(tabId, snap); // worker was restarted - rehydrate
+      }
+    } catch (e) { snap = null; }
+  }
+  if (!snap || !snap.record || snap.record.url !== snap.url) return null;
+  // The snapshot is only valid while this tab is STILL on warning.html for THIS url.
+  let valid = false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab && tab.url && tab.url.startsWith(WARNING_PAGE_BASE + "?")) {
+      valid = new URL(tab.url).searchParams.get("blocked") === snap.url;
+    }
+  } catch (e) { valid = false; }
+  if (!valid) { clearBlockedSnapshot(tabId); return null; }
+  return snap;
+}
 
 const NON_ANALYZABLE_SCHEMES = ["chrome:", "chrome-extension:", "edge:", "about:", "devtools:", "view-source:", "file:"];
 
@@ -76,25 +151,8 @@ function emptyRecord(url, generation) {
     dns: { available: false },
     redirect: { available: false }, // Rank 1 - filled in synchronously in startUrlAnalysis before first recomputeRisk
     risk: null,
-    // EXTERNAL THREAT-INTELLIGENCE VALIDATION LAYER: `webRisk` starts as an
-    // explicit "not yet checked" placeholder (pending:true, available:false)
-    // rather than null, so fuseWebRiskIntoRisk() can treat "no result yet"
-    // identically to "genuinely unavailable" - a safe passthrough in both
-    // cases (see js/webRiskClient.js). `finalRisk` is what the popup/badge/
-    // warning-redirect actually read; `risk` itself remains exactly what
-    // js/riskEngine.js decided, unmodified, for as long as this record exists.
-    webRisk: { available: false, pending: true, provider: "Google Web Risk", matched: false, threatTypes: [], expireTime: null, checkedAt: null, error: null },
-    finalRisk: null,
     updatedAt: Date.now(),
   };
-}
-
-/** Recomputes `record.finalRisk` from the current `record.risk` (PhishGuard's
- * own, untouched verdict) and `record.webRisk` (external validation state).
- * Call this every time either one changes - see every call site below. Pure
- * wiring only; all the actual fusion logic lives in js/webRiskClient.js. */
-function applyWebRiskFusion(record) {
-  record.finalRisk = record.risk ? fuseWebRiskIntoRisk(record.risk, record.webRisk) : record.risk;
 }
 
 /** True only if `record` is still the current, non-stale analysis for this
@@ -183,35 +241,65 @@ function notifyPopupOfDomUpdate(tabId) {
   });
 }
 
+function buildWarningDetails(risk) {
+  const breakdown = risk?.breakdown || {};
+  const corroboration = breakdown.corroboration || {};
+  const securityAnalysis = Array.isArray(risk?.securityAnalysis) ? risk.securityAnalysis : [];
+  const explanation = Array.isArray(risk?.explanation) ? risk.explanation : [];
+
+  // Keep the warning page explainable without changing any risk calculation.
+  // The values below are read directly from the already-computed risk result.
+  const categories = securityAnalysis
+    .filter((row) => row && row.label && row.text && row.id !== 'ml-model')
+    .map((row) => ({
+      label: row.label,
+      value: row.text,
+    }));
+
+  const comboLabels = [
+    ["credentialHarvestCombo", "Credential-harvesting behavior was directly observed on the page."],
+    ["brandPlusMlCombo", "The ML result was corroborated by brand-impersonation evidence."],
+    ["newDomainMlUrlCombo", "A newly registered domain was combined with elevated ML and URL evidence."],
+    ["strongMlPlusUrlOrDomainCombo", "Strong ML evidence was corroborated by meaningful URL or domain evidence."],
+    ["redirectBrandCredentialCombo", "A suspicious redirect chain was combined with brand impersonation and credential-related page behavior."],
+    ["redirectDowngradeCredentialCombo", "A suspicious HTTPS-to-HTTP downgrade was combined with a password field."],
+    ["typosquatCredentialCombo", "Typosquatting evidence was combined with credential-related page behavior."],
+    ["homoglyphCredentialCombo", "Homoglyph/Unicode brand impersonation was combined with credential-related page behavior."],
+    ["multiFieldDomainCombo", "Multiple sensitive field types were combined with brand/domain impersonation evidence."],
+  ];
+  const corroborationReasons = [];
+  for (const [key, text] of comboLabels) {
+    if (corroboration[key]) corroborationReasons.push(text);
+  }
+  if (corroboration.elevatedCount >= 2) {
+    corroborationReasons.push(`${corroboration.elevatedCount} independent evidence categories reached the elevated-risk level.`);
+  }
+
+  const evidence = explanation
+    .filter((x) => x && x.text)
+    .map((x) => x.text);
+
+  return {
+    mlScore: Number.isFinite(breakdown.ml?.score) ? breakdown.ml.score : null,
+    categories,
+    corroborationReasons: [...new Set(corroborationReasons)].slice(0, 10),
+    evidence: [...new Set(evidence)].slice(0, 10),
+  };
+}
+
 async function maybeRedirectToWarning(tabId, record) {
-  // finalRisk (PhishGuard's own verdict, optionally escalated by a Web Risk
-  // MATCH - see js/webRiskClient.js) is what actually gates the warning
-  // interstitial now. Falling back to record.risk covers the theoretical
-  // case this is ever called before applyWebRiskFusion() has run once -
-  // every real call site below calls fusion first, so in practice
-  // finalRisk is always already set by the time this runs.
-  const finalRisk = record.finalRisk || record.risk;
-  if (!finalRisk || finalRisk.verdict !== "HIGH_RISK") return;
+  if (!record.risk || record.risk.verdict !== "HIGH_RISK") return;
   const key = `${tabId}|${record.url}`;
   if (allowedOnce.has(key)) return;
   if (!isCurrent(tabId, record)) return; // stale - a newer navigation has superseded this record
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab || tab.url !== record.url) return; // navigated away already
-    let warningUrl =
+    const details = encodeURIComponent(JSON.stringify(buildWarningDetails(record.risk)));
+    const warningUrl =
       chrome.runtime.getURL("warning.html") +
-      `?blocked=${encodeURIComponent(record.url)}&score=${finalRisk.riskScore}`;
-    // Only attach the Web Risk reason/attribution when THIS verdict was
-    // actually produced by a Web Risk match (webRiskOverride === true) -
-    // never on a warning that PhishGuard's own ML/heuristics/DOM analysis
-    // already reached on its own (spec section 21: "do not incorrectly
-    // attach the Google attribution to warnings generated solely from
-    // PhishGuard's own ML/heuristics").
-    if (finalRisk.webRiskOverride) {
-      warningUrl += "&reason=webrisk";
-      const threatType = finalRisk.webRisk && finalRisk.webRisk.threatTypes && finalRisk.webRisk.threatTypes[0];
-      if (threatType) warningUrl += `&threatType=${encodeURIComponent(threatType)}`;
-    }
+      `?blocked=${encodeURIComponent(record.url)}&score=${record.risk.riskScore}&details=${details}`;
+    saveBlockedSnapshot(tabId, record); // preserve the analysis BEFORE the record is cleared by the redirect
     await chrome.tabs.update(tabId, { url: warningUrl });
   } catch (e) {
     /* tab may have closed or navigated */
@@ -298,8 +386,7 @@ async function startUrlAnalysis(tabId, url) {
   if (!isCurrent(tabId, record)) return; // superseded by a newer navigation while ML ran
   record.ml = ml;
   await recomputeRisk(record);
-  applyWebRiskFusion(record); // record.webRisk is still the "pending" placeholder here - safe passthrough, see emptyRecord()
-  updateBadge(tabId, record.finalRisk);
+  updateBadge(tabId, record.risk);
   await maybeRedirectToWarning(tabId, record);
 
   // Slower, optional steps run in the background and update the record
@@ -314,32 +401,15 @@ async function startUrlAnalysis(tabId, url) {
     if (!isCurrent(tabId, record)) return;
     record.domain = domain;
     await recomputeRisk(record);
-    applyWebRiskFusion(record);
-    updateBadge(tabId, record.finalRisk);
+    updateBadge(tabId, record.risk);
     maybeRedirectToWarning(tabId, record);
-  });
-
-  // EXTERNAL THREAT-INTELLIGENCE VALIDATION LAYER: runs fully in parallel
-  // with domain/DNS below, never blocking them or the fast path above (spec
-  // section 41). Checks record.url exactly as-is - the URL PhishGuard's own
-  // redirect analysis (Rank 1, already captured into record.redirect above)
-  // has already settled on as this navigation's destination - so this does
-  // NOT create a second redirect-tracking system (spec section 14).
-  checkWebRisk(record.url).then(async (webRisk) => {
-    if (!isCurrent(tabId, record)) return;
-    record.webRisk = webRisk;
-    applyWebRiskFusion(record);
-    updateBadge(tabId, record.finalRisk);
-    await maybeRedirectToWarning(tabId, record);
-    notifyPopupOfDomUpdate(tabId); // generic "something changed, re-fetch" push - see that function's own comment
   });
 
   getDnsRecords(facts.hostname).then(async (dns) => {
     if (!isCurrent(tabId, record)) return;
     record.dns = dns;
     await recomputeRisk(record);
-    applyWebRiskFusion(record);
-    updateBadge(tabId, record.finalRisk);
+    updateBadge(tabId, record.risk);
     maybeRedirectToWarning(tabId, record);
   });
 }
@@ -348,6 +418,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     startUrlAnalysis(tabId, changeInfo.url);
   }
+});
+
+// Drop a blocked-page snapshot as soon as its tab navigates anywhere other than
+// warning.html (Go back, new URL, etc.). Navigating to the blocked URL itself is
+// left to the Proceed-anyway handler / the validity check in
+// getValidBlockedSnapshot(). Additive listener - the one above is unchanged.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return;
+  const snap = blockedSnapshots.get(tabId);
+  if (!snap) return;
+  if (changeInfo.url.startsWith(WARNING_PAGE_BASE + "?") || changeInfo.url === snap.url) return;
+  clearBlockedSnapshot(tabId);
 });
 
 // RANK 1: chrome.webNavigation and chrome.webRequest are both purely
@@ -414,6 +496,7 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRedirect) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  clearBlockedSnapshot(tabId); // never let a closed tab's snapshot linger
   tabAnalysis.delete(tabId);
   tabGeneration.delete(tabId);
   clearChain(tabId); // Rank 1 - never let a closed tab's redirect chain linger
@@ -431,6 +514,33 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Registrable-domain lookups for content.js. The content script cannot load
+  // js/psl.js itself (see the note at the top of content.js), so the service
+  // worker, which already owns the PSL, answers. Only this extension's own
+  // content scripts (sender.tab present, same extension id) are served, and
+  // the result is read-only derived data (hostname -> eTLD+1).
+  if (message?.type === "PHISHGUARD_RESOLVE_REGISTRABLE_DOMAINS") {
+    if (sender.id !== chrome.runtime.id || !sender.tab || !Array.isArray(message.hostnames)) {
+      sendResponse({ ok: false });
+      return;
+    }
+    (async () => {
+      try {
+        const psl = await ensurePslLoaded();
+        const domains = {};
+        for (const h of message.hostnames.slice(0, 500)) {
+          if (typeof h === "string" && h.length > 0 && h.length <= 253) {
+            domains[h] = registrableDomainSync(h, psl);
+          }
+        }
+        sendResponse({ ok: true, domains });
+      } catch (e) {
+        sendResponse({ ok: false });
+      }
+    })();
+    return true; // keep the channel open for the async response
+  }
+
   if (message?.type === "PHISHGUARD_DOM_ANALYSIS" && sender.tab) {
     const tabId = sender.tab.id;
     (async () => {
@@ -442,8 +552,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!isCurrent(tabId, record)) return;
         record.domSignals = message.payload;
         await recomputeRisk(record);
-        applyWebRiskFusion(record);
-        updateBadge(tabId, record.finalRisk);
+        updateBadge(tabId, record.risk);
         maybeRedirectToWarning(tabId, record);
         notifyPopupOfDomUpdate(tabId);
         return;
@@ -470,8 +579,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!current || current.url !== msgUrl) return; // a newer navigation superseded this during the await
       current.domSignals = message.payload;
       await recomputeRisk(current);
-      applyWebRiskFusion(current);
-      updateBadge(tabId, current.finalRisk);
+      updateBadge(tabId, current.risk);
       maybeRedirectToWarning(tabId, current);
       notifyPopupOfDomUpdate(tabId);
     })();
@@ -485,9 +593,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // Read-only context for the standalone details.html page. Returns the SAME
+  // analysis record PHISHGUARD_GET_ANALYSIS returns (never recomputed here),
+  // plus whether the user has chosen "Proceed anyway" for this exact tab+URL
+  // (so the page can state accurately whether the warning page was bypassed).
+  // Accepted only from this extension's own pages.
+  if (message?.type === "PHISHGUARD_GET_DETAILS_CONTEXT") {
+    if (!sender.url || !sender.url.startsWith(chrome.runtime.getURL("")) || !Number.isInteger(message.tabId)) {
+      sendResponse(null);
+      return true;
+    }
+    const tabId = message.tabId;
+    (async () => {
+      const live = tabAnalysis.get(tabId) || null;
+      if (live) {
+        sendResponse({ record: live, proceededAnyway: allowedOnce.has(`${tabId}|${live.url}`), source: "live" });
+        return;
+      }
+      // No live record: the tab may be showing warning.html for a HIGH_RISK page.
+      const snap = await getValidBlockedSnapshot(tabId);
+      sendResponse(snap
+        ? { record: snap.record, proceededAnyway: false, source: "blocked-snapshot", savedAt: snap.savedAt }
+        : { record: null, proceededAnyway: false, source: "none" });
+    })();
+    return true;
+  }
+
   if (message?.type === "PHISHGUARD_PROCEED_ANYWAY") {
     const { tabId, url } = message;
     allowedOnce.add(`${tabId}|${url}`);
+    clearBlockedSnapshot(tabId);
     chrome.tabs.update(tabId, { url });
     sendResponse({ ok: true });
     return true;
